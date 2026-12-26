@@ -13,15 +13,4 @@ They are small 32-bit cores running at 200 MHz, separate from
 the main Arm core that runs Linux.
 
 ## Architecture
-
-```
-            I2C (SCCB): configuration
-Linux  --------------------------------> OV7670
-  |                                        |
-  | load firmware (remoteproc)             | D0-D7, PCLK,
-  v                                        | HREF, VSYNC
- PRU  <------------------------------------+
-  |
-  v
- DDR frame buffer --> interrupt --> Linux driver --> /dev/video0
-```
+![Image description](docs/pru-cam.png)
