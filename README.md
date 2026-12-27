@@ -17,27 +17,41 @@ the main Arm core that runs Linux.
 
 ## Wiring
 
-| OV7670 | BBB | OV7670 | BBB |
+Power off the board before wiring.
+
+### Data bus
+
+| OV7670 | BBB | PRU0 R31 bit | AM335x pad |
 |---|---|---|---|
-| 3V3 | P9_3 | D0 | P9_31 |
-| GND | P9_1 | D1 | P9_29 |
-| SIOC | P9_19 | D2 | P9_30 |
-| SIOD | P9_20 | D3 | P9_28 |
-| XCLK | P9_14 | D4 | P9_42 |
-| RESET | P9_4 (3.3 V) | D5 | P9_27 |
-| PWDN | P9_2 (GND) | D6 | P9_41 |
-| VSYNC | P8_15 | D7 | P9_25 |
-| HREF | P9_24 | PCLK | P8_16 |
+| D0 | P9_31 | 0 | mcasp0_aclkx |
+| D1 | P9_29 | 1 | mcasp0_fsx |
+| D2 | P9_30 | 2 | mcasp0_axr0 |
+| D3 | P9_28 | 3 | mcasp0_ahclkr |
+| D4 | P9_42 | 4 | mcasp0_aclkr |
+| D5 | P9_27 | 5 | mcasp0_fsr |
+| D6 | P9_41 | 6 | mcasp0_axr1 |
+| D7 | P9_25 | 7 | mcasp0_ahclkx |
+
+### Sync, control and power
+
+| OV7670 | BBB | Note |
+|---|---|---|
+| PCLK | P8_16 | PRU0 R31 bit 14 |
+| VSYNC | P8_15 | PRU0 R31 bit 15 |
+| HREF | P9_24 | PRU0 R31 bit 16 |
+| XCLK | P9_14 | 10 MHz from ehrpwm1a |
+| SIOC | P9_19 | I2C2 SCL |
+| SIOD | P9_20 | I2C2 SDA |
+| RESET | P9_4 | 3.3 V |
+| PWDN | P9_2 | GND |
+| 3V3 | P9_3 | 3.3 V only |
+| GND | P9_1 | Ground |
 
 ## Device tree
 
-Changes to `am335x-boneblack.dts`:
+Changes to `am335x-boneblack.dts`.
 
-- Pinmux: P9_14 as `ehrpwm1a`; data and sync pins as PRU inputs
-  (mode 6).
-- Enable `epwmss1` and `ehrpwm1`.
-- Disable `lcdc` and `mcasp0` (HDMI shares the pins).
-- Reserve 1 MB of DDR for the frame:
+Add inside the root `/ { }` node to reserve 1 MB for the frame:
 
 ```dts
 reserved-memory {
@@ -45,10 +59,62 @@ reserved-memory {
 	#size-cells = <1>;
 	ranges;
 
-	buffer@9f000000 {
-		reg = <0x9f000000 0x100000>;
+	cam_buf: buffer@9f000000 {
+		reg = <0x9f000000 0x100000>;	/* 1 MB */
 		no-map;
 	};
+};
+```
+
+Add at the top level. Note that `pinctrl-0` replaces the list from
+`am335x-bone-common.dtsi`, so `clkout2_pin` is dropped:
+
+```dts
+&am33xx_pinmux {
+	pinctrl-0 = <&cam_xclk_pins &cam_bus_pins>;
+
+	cam_xclk_pins: cam-xclk-pins {
+		pinctrl-single,pins = <
+			AM33XX_PADCONF(AM335X_PIN_GPMC_A2, PIN_OUTPUT, MUX_MODE6)
+		>;
+	};
+
+	cam_bus_pins: cam-bus-pins {
+		pinctrl-single,pins = <
+			AM33XX_PADCONF(AM335X_PIN_MCASP0_ACLKX,  PIN_INPUT_PULLDOWN, MUX_MODE6) /* D0 */
+			AM33XX_PADCONF(AM335X_PIN_MCASP0_FSX,    PIN_INPUT_PULLDOWN, MUX_MODE6) /* D1 */
+			AM33XX_PADCONF(AM335X_PIN_MCASP0_AXR0,   PIN_INPUT_PULLDOWN, MUX_MODE6) /* D2 */
+			AM33XX_PADCONF(AM335X_PIN_MCASP0_AHCLKR, PIN_INPUT_PULLDOWN, MUX_MODE6) /* D3 */
+			AM33XX_PADCONF(AM335X_PIN_MCASP0_ACLKR,  PIN_INPUT_PULLDOWN, MUX_MODE6) /* D4 */
+			AM33XX_PADCONF(AM335X_PIN_MCASP0_FSR,    PIN_INPUT_PULLDOWN, MUX_MODE6) /* D5 */
+			AM33XX_PADCONF(AM335X_PIN_MCASP0_AXR1,   PIN_INPUT_PULLDOWN, MUX_MODE6) /* D6 */
+			AM33XX_PADCONF(AM335X_PIN_MCASP0_AHCLKX, PIN_INPUT_PULLDOWN, MUX_MODE6) /* D7 */
+			AM33XX_PADCONF(AM335X_PIN_GPMC_AD14,     PIN_INPUT_PULLDOWN, MUX_MODE6) /* PCLK */
+			AM33XX_PADCONF(AM335X_PIN_GPMC_AD15,     PIN_INPUT_PULLDOWN, MUX_MODE6) /* VSYNC */
+			AM33XX_PADCONF(AM335X_PIN_UART1_TXD,     PIN_INPUT_PULLDOWN, MUX_MODE6) /* HREF */
+
+			/* P9_42 and P9_41 also connect to these pads: keep as inputs */
+			AM33XX_PADCONF(AM335X_PIN_ECAP0_IN_PWM0_OUT, PIN_INPUT, MUX_MODE7)
+			AM33XX_PADCONF(AM335X_PIN_XDMA_EVENT_INTR1,  PIN_INPUT, MUX_MODE7)
+		>;
+	};
+};
+
+&epwmss1 {
+	status = "okay";
+};
+
+&ehrpwm1 {
+	status = "okay";
+};
+
+/* HDMI shares the camera pins */
+&lcdc {
+	status = "disabled";
+};
+
+&mcasp0 {
+	status = "disabled";
 };
 ```
 
