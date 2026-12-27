@@ -1,24 +1,50 @@
 /*
- * OV7670 frame counter for PRU0
+ * OV7670 QVGA (320x240) frame capture for PRU0
  *
  * Wiring (pinmux is set in the Linux device tree):
+ *   D0    -> P9_31   R31 bit 0
+ *   D1    -> P9_29   R31 bit 1
+ *   D2    -> P9_30   R31 bit 2
+ *   D3    -> P9_28   R31 bit 3
+ *   D4    -> P9_42   R31 bit 4
+ *   D5    -> P9_27   R31 bit 5
+ *   D6    -> P9_41   R31 bit 6
+ *   D7    -> P9_25   R31 bit 7
+ *   PCLK  -> P8_16   R31 bit 14
  *   VSYNC -> P8_15   R31 bit 15
- *   HREF  -> P9_31   R31 bit 0
- *   PCLK  -> P9_29   R31 bit 1
+ *   HREF  -> P9_24   R31 bit 16
  *   XCLK  <- P9_14   10 MHz PWM from Linux
+ *
+ * Memory:
+ *                  PRU address   Linux address
+ *   Control        0x00010000    0x4A310000   (PRU shared RAM)
+ *   Frame data     0x9F000000    0x9F000000   (reserved DDR)
+ *
+ * Control words:
+ *   [0]  write 1 to request a frame, PRU writes 0 when done
+ *   [1]  lines captured
+ *   [2]  bytes in the last line
  */
 #include <stdint.h>
 
-#define VSYNC   (1u << 15)
-#define HREF    (1u << 0)
-#define PCLK    (1u << 1)
+/* R31 input bits */
+#define DATA_MASK       0xFFu           /* D0-D7 */
+#define PCLK_BIT        (1u << 14)
+#define VSYNC_BIT       (1u << 15)
+#define HREF_BIT        (1u << 16)
 
-/* PRU shared RAM, seen by Linux at 0x4A310000 */
-#define SHARED_RAM  ((volatile uint32_t *)0x00010000)
-#define FW_MARKER   0xCAFE0003
+/* Frame size */
+#define WIDTH_BYTES     640             /* 320 pixels x 2 bytes */
+#define HEIGHT          240
 
-/* Read all input pins. Inline asm avoids a pru-gcc crash. */
-static uint32_t read_r31(void)
+/* PRU configuration: clear STANDBY_INIT to reach DDR */
+#define PRU_SYSCFG      (*(volatile uint32_t *)0x00026004)
+#define STANDBY_INIT    (1u << 4)
+
+#define CONTROL         ((volatile uint32_t *)0x00010000)
+#define FRAME           ((volatile uint32_t *)0x9F000000)
+
+static inline uint32_t read_r31(void)
 {
 	uint32_t value;
 
@@ -27,90 +53,97 @@ static uint32_t read_r31(void)
 	return value;
 }
 
-static int is_high(uint32_t pin)
+static inline void wait_high(uint32_t pin)
 {
-	if (read_r31() & pin)
-		return 1;
-
-	return 0;
-}
-
-static void wait_high(uint32_t pin)
-{
-	while (!is_high(pin)) {
-		/* do nothing */
+	while (!(read_r31() & pin)) {
 	}
 }
 
-static void wait_low(uint32_t pin)
+static inline void wait_low(uint32_t pin)
 {
-	while (is_high(pin)) {
-		/* do nothing */
+	while (read_r31() & pin) {
 	}
-}
-
-/* Count the bytes of one line: one byte per PCLK rising edge */
-static uint32_t count_line(void)
-{
-	uint32_t clocks = 0;
-
-	while (1) {
-		/* wait for the next rising edge */
-		wait_low(PCLK);
-		wait_high(PCLK);
-
-		/* HREF low means the line has ended */
-		if (!is_high(HREF))
-			break;
-
-		clocks++;
-	}
-
-	return clocks;
 }
 
 /*
- * Timing (default VGA, YUV422):
+ * QVGA timing (YUV422):
  *
  *   VSYNC _|‾|______________________________________|‾|_
+ *
  *   HREF  _____|‾‾‾‾‾|___|‾‾‾‾‾|___ ... ___|‾‾‾‾‾|_____
- *               line 0    line 1            line 479
+ *               line 0    line 1            line 239
  *
  *   HREF  __|‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾|__
+ *
  *   PCLK  ____|‾‾‾|___|‾‾‾|___|‾‾‾|___|‾‾‾|_______
+ *
  *   D0-D7 --< B0  ><  B1  ><  B2  ><  B3  >-------
  */
-int main(void)
-{
-	uint32_t frames = 0;
-	uint32_t lines;
-	uint32_t clocks_per_line;
 
-	SHARED_RAM[0] = 0;		/* frames */
-	SHARED_RAM[1] = 0;		/* lines per frame */
-	SHARED_RAM[2] = 0;		/* PCLK edges per line */
-	SHARED_RAM[3] = FW_MARKER;
+/* Capture one line into DDR, return the number of bytes received */
+static uint32_t capture_one_line(uint32_t line_num)
+{
+	uint32_t byte_count = 0;
+	uint32_t word = 0;
 
 	while (1) {
+		uint32_t pins, data, index;
+
+		wait_low(PCLK_BIT);
+		wait_high(PCLK_BIT);
+		pins = read_r31();
+
+		/* HREF low: end of line */
+		if (!(pins & HREF_BIT))
+			break;
+
+		/* pack 4 bytes into one 32-bit word */
+		data = pins & DATA_MASK;
+		word |= data << ((byte_count % 4) * 8);
+
+		if (byte_count % 4 == 3) {
+			if (line_num < HEIGHT && byte_count < WIDTH_BYTES) {
+				index = line_num * (WIDTH_BYTES / 4) + byte_count / 4;
+				FRAME[index] = word;
+			}
+			word = 0;
+		}
+
+		byte_count++;
+	}
+
+	return byte_count;
+}
+
+int main(void)
+{
+	uint32_t lines, bytes;
+
+	PRU_SYSCFG &= ~STANDBY_INIT;
+	CONTROL[0] = 0;
+
+	while (1) {
+		/* wait until Linux requests a frame */
+		while (CONTROL[0] == 0) {
+		}
+
+		/* a new frame starts when the VSYNC pulse ends */
+		wait_high(VSYNC_BIT);
+		wait_low(VSYNC_BIT);
+
 		lines = 0;
-		clocks_per_line = 0;
+		bytes = 0;
 
-		/* A new frame starts when the VSYNC pulse ends */
-		wait_high(VSYNC);
-		wait_low(VSYNC);
-
-		/* Count lines until the next VSYNC pulse */
-		while (!is_high(VSYNC)) {
-			if (is_high(HREF)) {
-				clocks_per_line = count_line();
+		/* capture lines until the next VSYNC pulse */
+		while (!(read_r31() & VSYNC_BIT)) {
+			if (read_r31() & HREF_BIT) {
+				bytes = capture_one_line(lines);
 				lines++;
 			}
 		}
 
-		frames++;
-
-		SHARED_RAM[0] = frames;
-		SHARED_RAM[1] = lines;
-		SHARED_RAM[2] = clocks_per_line;
+		CONTROL[1] = lines;
+		CONTROL[2] = bytes;
+		CONTROL[0] = 0;		/* done */
 	}
 }
